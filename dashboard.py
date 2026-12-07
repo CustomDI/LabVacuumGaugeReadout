@@ -1,0 +1,326 @@
+"""Dark Plotly dashboard for an INFICON BPG400 gauge.
+
+Run with ``python dashboard.py --port /dev/your-serial-port``.
+"""
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import atexit
+
+from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
+import plotly.graph_objects as go
+from openpyxl import Workbook
+import serial
+
+from vacuumgauge import VacuumGauge
+
+
+POLL_INTERVAL_MS = 1000
+MAX_HISTORY = 600
+RECORDINGS_DIR = Path("recordings")
+
+app = Dash(__name__, title="BPG400 / Vacuum")
+_gauge = None
+_workbook = None
+_worksheet = None
+_recording_path = None
+_recording_message = "IDLE"
+
+
+def _connect_gauge(port):
+    global _gauge
+    if _gauge is None:
+        _gauge = VacuumGauge(port)
+    return _gauge
+
+
+def _start_recording():
+    global _workbook, _worksheet, _recording_path, _recording_message
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = RECORDINGS_DIR / f"bpg400_{timestamp}.xlsx"
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Pressure"
+    worksheet.append(["Timestamp", "Pressure (Torr)"])
+    workbook.save(path)
+    _recording_path = path
+    _workbook = workbook
+    _worksheet = worksheet
+    _recording_message = f"RECORDING · {path.name}"
+
+
+def _stop_recording():
+    global _workbook, _worksheet, _recording_path, _recording_message
+    path = _recording_path
+    if _workbook is not None:
+        _workbook.save(path)
+        _workbook.close()
+    _workbook = None
+    _worksheet = None
+    _recording_path = None
+    if path is not None:
+        _recording_message = f"SAVED · {path}"
+    return path
+
+
+def _record_reading(timestamp, pressure):
+    if _worksheet is not None:
+        _worksheet.append([timestamp, pressure])
+        try:
+            _workbook.save(_recording_path)
+        except OSError:
+            _worksheet.delete_rows(_worksheet.max_row)
+            raise
+
+
+def _close_resources():
+    if _workbook is not None:
+        _workbook.save(_recording_path)
+        _workbook.close()
+    if _gauge is not None:
+        _gauge.ser.close()
+
+
+atexit.register(_close_resources)
+
+
+def _initial_figure():
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=[],
+            y=[],
+            mode="lines",
+            line={"color": "#d7ff3f", "width": 2},
+            hovertemplate="%{x}<br>%{y:.6g} Torr<extra></extra>",
+        )
+    )
+    figure.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 70, "r": 30, "t": 24, "b": 55},
+        xaxis={
+            "title": "TIME",
+            "showgrid": True,
+            "gridcolor": "#252a2d",
+            "linecolor": "#41494d",
+            "zeroline": False,
+        },
+        yaxis={
+            "title": "PRESSURE / TORR",
+            "type": "log",
+            "showgrid": True,
+            "gridcolor": "#252a2d",
+            "linecolor": "#41494d",
+            "zeroline": False,
+            "exponentformat": "power",
+        },
+        showlegend=False,
+        uirevision="bpg400-pressure",
+    )
+    return figure
+
+
+app.layout = html.Main(
+    className="dashboard",
+    children=[
+        html.Header(
+            className="topbar",
+            children=[
+                html.Div(
+                    [
+                        html.Div("INSTRUMENTATION / VACUUM", className="eyebrow"),
+                        html.H1("BPG400", className="brand"),
+                    ]
+                ),
+                html.Div(
+                    [
+                        html.Span(className="status-dot"),
+                        html.Span("DASHBOARD ONLINE", className="live-label"),
+                    ],
+                    className="live-indicator",
+                ),
+            ],
+        ),
+        html.Section(
+            className="readout-panel",
+            children=[
+                html.Div(
+                    [
+                        html.Div("CHAMBER PRESSURE", className="eyebrow"),
+                        html.Div(
+                            [
+                                html.Span("--", id="pressure-value", className="pressure-value"),
+                                html.Span("TORR", className="pressure-unit"),
+                            ],
+                            className="pressure-line",
+                        ),
+                        html.Div(
+                            "Waiting for gauge data",
+                            id="connection-status",
+                            className="connection-status",
+                        ),
+                    ],
+                    className="readout",
+                ),
+                html.Div(
+                    [
+                        html.Div("ACQUISITION", className="eyebrow"),
+                        html.Div(
+                            [
+                                html.Button("RECORD", id="record-button", n_clicks=0),
+                                html.Button(
+                                    "STOP",
+                                    id="stop-button",
+                                    n_clicks=0,
+                                    disabled=True,
+                                ),
+                            ],
+                            className="button-row",
+                        ),
+                        html.Div("IDLE", id="recording-status", className="recording-status"),
+                    ],
+                    className="controls",
+                ),
+            ],
+        ),
+        html.Section(
+            className="chart-panel",
+            children=[
+                html.Div(
+                    [
+                        html.Div("PRESSURE TRACE", className="eyebrow"),
+                        html.Div("Rolling history · last 10 minutes", className="chart-caption"),
+                    ],
+                    className="chart-heading",
+                ),
+                dcc.Graph(
+                    id="pressure-chart",
+                    figure=_initial_figure(),
+                    config={"displayModeBar": False, "responsive": True},
+                    className="chart",
+                ),
+            ],
+        ),
+        html.Footer(
+            [
+                html.Span("INFICON / BPG400"),
+                html.Span("RS232C · 9600 BAUD · 8-N-1"),
+            ],
+            className="footer",
+        ),
+        dcc.Interval(id="poll-interval", interval=POLL_INTERVAL_MS, n_intervals=0),
+        dcc.Store(id="port-name", data=os.environ.get("BPG400_PORT")),
+    ],
+)
+
+
+@app.callback(
+    Output("pressure-chart", "extendData"),
+    Output("pressure-value", "children"),
+    Output("connection-status", "children"),
+    Output("connection-status", "className"),
+    Output("record-button", "disabled"),
+    Output("stop-button", "disabled"),
+    Output("recording-status", "children"),
+    Input("poll-interval", "n_intervals"),
+    Input("record-button", "n_clicks"),
+    Input("stop-button", "n_clicks"),
+    State("port-name", "data"),
+)
+def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, port):
+    global _workbook, _recording_message
+    trigger = ctx.triggered_id
+    status = "Waiting for gauge data"
+    status_class = "connection-status"
+    value = "--"
+    action_error = None
+    chart_update = no_update
+
+    if trigger == "record-button" and _workbook is None:
+        try:
+            _start_recording()
+        except OSError as error:
+            action_error = f"Recording could not start: {error}"
+    elif trigger == "stop-button" and _workbook is not None:
+        try:
+            _stop_recording()
+        except OSError as error:
+            action_error = f"Recording could not be saved: {error}"
+
+    reading = None
+    try:
+        reading = _connect_gauge(port).read_measurement(timeout=0.2)
+    except TimeoutError:
+        status = "Gauge connected · waiting for frame"
+    except (serial.SerialException, OSError) as error:
+        status = f"Serial connection error: {error}"
+        status_class = "connection-status error"
+
+    if reading is not None:
+        try:
+            pressure = reading.pressure
+            if pressure is not None and reading.unit != "Torr":
+                pressure *= {"mbar": 100.0, "Pa": 1.0}[reading.unit]
+                pressure /= 133.32236842105263
+        except KeyError as error:
+            status = f"Unsupported gauge unit: {error}"
+            status_class = "connection-status error"
+        else:
+            if pressure is None:
+                status = f"Pressure unavailable · unit {reading.unit}"
+                status_class = "connection-status error"
+            else:
+                value = f"{pressure:.6g}"
+                timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                chart_update = (
+                    {"x": [[timestamp]], "y": [[pressure]]},
+                    [0],
+                    MAX_HISTORY,
+                )
+                try:
+                    _record_reading(timestamp, pressure)
+                except OSError as error:
+                    action_error = f"Recording write error: {error}"
+            status = reading.error if reading.error != "No error" else "Gauge online"
+            if reading.error != "No error":
+                status_class = "connection-status error"
+
+    if action_error is not None:
+        status = action_error
+        status_class = "connection-status error"
+
+    is_recording = _workbook is not None
+    return (
+        chart_update,
+        value,
+        status,
+        status_class,
+        is_recording,
+        not is_recording,
+        _recording_message,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BPG400 live vacuum dashboard")
+    parser.add_argument(
+        "--port",
+        default=os.environ.get("BPG400_PORT"),
+        help="serial device path (or set BPG400_PORT)",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--web-port", type=int, default=8050)
+    args = parser.parse_args()
+    if not args.port:
+        parser.error("provide --port or set BPG400_PORT")
+    app.layout.children[-1].data = args.port
+    app.run(host=args.host, port=args.web_port, debug=False)
+
+
+if __name__ == "__main__":
+    main()
