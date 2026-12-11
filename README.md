@@ -1,6 +1,6 @@
 # BPG400 Vacuum Dashboard
 
-A dark Plotly dashboard for live BPG400 pressure readings in Torr. Use Python
+A Plotly dashboard for live BPG400 pressure readings in Torr. Use Python
 3.9 or newer.
 
 ```bash
@@ -10,8 +10,13 @@ python3 dashboard.py --port /dev/cu.usbserial-A7022UKB
 
 The port can also be supplied with `BPG400_PORT`. Open
 <http://127.0.0.1:8050> in a browser; use `--host` or `--web-port` to change
-the web server address. The chart keeps the most recent 600 samples (about ten
-minutes at the one-second polling interval).
+the web server address. Use **LIGHT MODE** / **DARK MODE** to change the theme.
+The **LIVE · 10 MIN** chart shows the most recent 600 samples (about ten
+minutes at the one-second polling interval). **ALL RECORDING** shows all
+samples from the current recording, or the most recently stopped recording;
+it is empty until a recording has been started. Starting a new recording
+replaces that view. These views are scoped to the running dashboard process;
+previously saved recordings can be exported using the instructions below.
 
 Select **RECORD** to create a timestamped SQLite database (`.sqlite3`) in
 `recordings/`, then select **STOP** to finish recording. The `readings` table

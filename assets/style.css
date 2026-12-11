@@ -6,7 +6,29 @@
   --muted: #8c969a;
   --text: #f0f2ed;
   --accent: #d7ff3f;
+  --accent-hover: #e6ff83;
+  --button-text: #111416;
+  --disabled-bg: #252a2d;
+  --disabled-text: #788184;
+  --grid: rgba(255, 255, 255, 0.018);
+  --error: #ff7468;
   font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+}
+
+.theme-light {
+  color-scheme: light;
+  --background: #f1f5f2;
+  --panel: #ffffff;
+  --line: #c6d1cc;
+  --muted: #536661;
+  --text: #1a292a;
+  --accent: #426d00;
+  --accent-hover: #325300;
+  --button-text: #ffffff;
+  --disabled-bg: #e1e9e4;
+  --disabled-text: #677971;
+  --grid: rgba(35, 70, 50, 0.04);
+  --error: #ad3026;
 }
 
 * {
@@ -16,9 +38,13 @@
 body {
   margin: 0;
   min-width: 320px;
+}
+
+.app-shell {
+  min-height: 100vh;
   background:
-    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px),
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px),
     var(--background);
   background-size: 32px 32px;
   color: var(--text);
@@ -55,7 +81,9 @@ button {
 .recording-status,
 .connection-status,
 .pressure-unit,
-.button-row button {
+.button-row button,
+#theme-toggle,
+.chart-range {
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   letter-spacing: 0.08em;
 }
@@ -80,6 +108,20 @@ button {
   color: var(--accent);
 }
 
+#theme-toggle {
+  margin-left: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 10px;
+}
+
+#theme-toggle:hover {
+  border-color: var(--accent);
+}
+
 .status-dot {
   width: 8px;
   height: 8px;
@@ -102,7 +144,7 @@ button {
 .controls,
 .chart-panel {
   border: 1px solid var(--line);
-  background: rgba(25, 29, 31, 0.94);
+  background: var(--panel);
 }
 
 .readout,
@@ -142,10 +184,11 @@ button {
   min-height: 16px;
   color: var(--muted);
   font-size: 10px;
+  overflow-wrap: anywhere;
 }
 
 .connection-status.error {
-  color: #ff7468;
+  color: var(--error);
 }
 
 .controls {
@@ -167,20 +210,20 @@ button {
   border: 1px solid var(--accent);
   border-radius: 0;
   background: var(--accent);
-  color: #111416;
+  color: var(--button-text);
   cursor: pointer;
   font-size: 11px;
   font-weight: 500;
 }
 
 .button-row button:hover:not(:disabled) {
-  background: #e6ff83;
+  background: var(--accent-hover);
 }
 
 .button-row button:disabled {
-  border-color: #3a4245;
-  background: #252a2d;
-  color: #788184;
+  border-color: var(--line);
+  background: var(--disabled-bg);
+  color: var(--disabled-text);
   cursor: not-allowed;
 }
 
@@ -193,6 +236,31 @@ button {
   align-items: baseline;
   justify-content: space-between;
   padding: 0 2px;
+  gap: 16px;
+}
+
+.chart-options {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.chart-range {
+  display: flex;
+  gap: 10px;
+  color: var(--text);
+  font-size: 10px;
+}
+
+.chart-range label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.chart-range input {
+  accent-color: var(--accent);
 }
 
 .chart-caption {
@@ -232,6 +300,12 @@ button {
     align-items: flex-start;
     flex-direction: column;
     gap: 7px;
+  }
+
+  .chart-options {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .footer {
