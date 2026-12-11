@@ -137,12 +137,12 @@ class VacuumGauge:
         self._parser = BPG400FrameParser()
 
     def read_measurement(self, timeout: float = 2.0) -> GaugeReading:
-        """Read and decode the next complete frame, or time out if none arrives."""
+        """Return the newest complete queued frame, or time out if none arrives."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            readings = self._parser.feed(self.ser.read(1))
+            readings = self._parser.feed(self.ser.read(max(1, self.ser.in_waiting)))
             if readings:
-                return readings[0]
+                return readings[-1]
         raise TimeoutError("Timed out waiting for a BPG400 transmit frame")
 
     def read_pressure(self, unit: Optional[str] = None) -> Optional[float]:

@@ -8,10 +8,11 @@ from datetime import datetime
 import os
 from pathlib import Path
 import atexit
+import sqlite3
+from threading import Lock
 
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 import plotly.graph_objects as go
-from openpyxl import Workbook
 import serial
 
 from vacuumgauge import VacuumGauge
@@ -23,10 +24,10 @@ RECORDINGS_DIR = Path("recordings")
 
 app = Dash(__name__, title="BPG400 / Vacuum")
 _gauge = None
-_workbook = None
-_worksheet = None
+_recording = None
 _recording_path = None
 _recording_message = "IDLE"
+_callback_lock = Lock()
 
 
 def _connect_gauge(port):
@@ -37,29 +38,31 @@ def _connect_gauge(port):
 
 
 def _start_recording():
-    global _workbook, _worksheet, _recording_path, _recording_message
+    global _recording, _recording_path, _recording_message
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    path = RECORDINGS_DIR / f"bpg400_{timestamp}.xlsx"
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = "Pressure"
-    worksheet.append(["Timestamp", "Pressure (Torr)"])
-    workbook.save(path)
+    path = RECORDINGS_DIR / f"bpg400_{timestamp}.sqlite3"
+    connection = sqlite3.connect(path, check_same_thread=False)
+    try:
+        connection.execute("PRAGMA synchronous=FULL")
+        with connection:
+            connection.execute(
+                "CREATE TABLE readings (timestamp TEXT NOT NULL, pressure_torr REAL NOT NULL)"
+            )
+    except sqlite3.Error:
+        connection.close()
+        raise
     _recording_path = path
-    _workbook = workbook
-    _worksheet = worksheet
+    _recording = connection
     _recording_message = f"RECORDING · {path.name}"
 
 
 def _stop_recording():
-    global _workbook, _worksheet, _recording_path, _recording_message
+    global _recording, _recording_path, _recording_message
     path = _recording_path
-    if _workbook is not None:
-        _workbook.save(path)
-        _workbook.close()
-    _workbook = None
-    _worksheet = None
+    if _recording is not None:
+        _recording.close()
+    _recording = None
     _recording_path = None
     if path is not None:
         _recording_message = f"SAVED · {path}"
@@ -67,21 +70,22 @@ def _stop_recording():
 
 
 def _record_reading(timestamp, pressure):
-    if _worksheet is not None:
-        _worksheet.append([timestamp, pressure])
-        try:
-            _workbook.save(_recording_path)
-        except OSError:
-            _worksheet.delete_rows(_worksheet.max_row)
-            raise
+    if _recording is not None:
+        with _recording:
+            _recording.execute(
+                "INSERT INTO readings (timestamp, pressure_torr) VALUES (?, ?)",
+                (timestamp, pressure),
+            )
 
 
 def _close_resources():
-    if _workbook is not None:
-        _workbook.save(_recording_path)
-        _workbook.close()
-    if _gauge is not None:
-        _gauge.ser.close()
+    with _callback_lock:
+        try:
+            if _recording is not None:
+                _recording.close()
+        finally:
+            if _gauge is not None:
+                _gauge.ser.close()
 
 
 atexit.register(_close_resources)
@@ -233,7 +237,12 @@ app.layout = html.Main(
     State("port-name", "data"),
 )
 def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, port):
-    global _workbook, _recording_message
+    with _callback_lock:
+        return _update_dashboard(port)
+
+
+def _update_dashboard(port):
+    global _recording_message
     trigger = ctx.triggered_id
     status = "Waiting for gauge data"
     status_class = "connection-status"
@@ -241,15 +250,15 @@ def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, port):
     action_error = None
     chart_update = no_update
 
-    if trigger == "record-button" and _workbook is None:
+    if trigger == "record-button" and _recording is None:
         try:
             _start_recording()
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             action_error = f"Recording could not start: {error}"
-    elif trigger == "stop-button" and _workbook is not None:
+    elif trigger == "stop-button" and _recording is not None:
         try:
             _stop_recording()
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             action_error = f"Recording could not be saved: {error}"
 
     reading = None
@@ -284,8 +293,9 @@ def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, port):
                 )
                 try:
                     _record_reading(timestamp, pressure)
-                except OSError as error:
+                except (OSError, sqlite3.Error) as error:
                     action_error = f"Recording write error: {error}"
+                    _recording_message = f"RECORDING ERROR · {error}"
             status = reading.error if reading.error != "No error" else "Gauge online"
             if reading.error != "No error":
                 status_class = "connection-status error"
@@ -294,7 +304,7 @@ def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, port):
         status = action_error
         status_class = "connection-status error"
 
-    is_recording = _workbook is not None
+    is_recording = _recording is not None
     return (
         chart_update,
         value,

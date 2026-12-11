@@ -13,6 +13,20 @@ The port can also be supplied with `BPG400_PORT`. Open
 the web server address. The chart keeps the most recent 600 samples (about ten
 minutes at the one-second polling interval).
 
-Select **RECORD** to create a timestamped `.xlsx` file in `recordings/`, then
-select **STOP** to finish recording. The spreadsheet contains local timestamps
-and pressure values in Torr.
+Select **RECORD** to create a timestamped SQLite database (`.sqlite3`) in
+`recordings/`, then select **STOP** to finish recording. The `readings` table
+contains local ISO 8601 timestamps in `timestamp` and pressure values in Torr
+in `pressure_torr`. Each reading is committed separately with SQLite's full
+sync setting, so committed readings survive a process crash; a reading being
+written at the time of a crash may be lost. Keep the database and any adjacent
+SQLite journal file together if recovering after an interruption.
+
+If the gauge transmits faster than the dashboard polls, each poll displays and
+records the newest complete available frame, discarding older queued frames;
+this is sampled data, not a record of every frame. For spreadsheet use, export
+a recording to CSV with:
+
+```bash
+sqlite3 -header -csv recordings/your-recording.sqlite3 \
+  'SELECT timestamp, pressure_torr FROM readings ORDER BY rowid' > readings.csv
+```
