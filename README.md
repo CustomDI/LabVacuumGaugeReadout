@@ -10,6 +10,10 @@ python3 -m pip install -r requirements.txt
 python3 desktop.py
 ```
 
+On Ubuntu, first set up GTK as described in the build section below and use
+the same virtual environment to run `python desktop.py`. The base `pywebview`
+package alone does not install a Linux GUI backend.
+
 Select an available serial port or enter its path in the live view. Use
 **REFRESH PORTS** after connecting a device. You can also start the application
 with `--port /dev/your-serial-port` or set `BPG400_PORT`.
@@ -71,11 +75,26 @@ On macOS this creates `dist/BPG400 Vacuum.app`. It is an unsigned application
 bundle; distribution to other Macs may require Apple signing and notarization.
 On Linux this creates the single executable `dist/bpg400-vacuum`. It bundles
 Python dependencies but still needs a compatible desktop and system GUI
-libraries. On Debian/Ubuntu, install GTK 3, PyGObject, and WebKitGTK (for
-example `python3-gi`, `gir1.2-gtk-3.0`, and `gir1.2-webkit2-4.1`) on the build
-machine; use a Python environment that can import the system `gi` package.
+libraries. On Ubuntu, install the GTK backend and create a virtual environment
+that can see the system's PyGObject bindings:
+
+```bash
+sudo apt install python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1
+/usr/bin/python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+python -m pip install -r requirements-build.txt
+python -c 'import gi, gi._gi_cairo; gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.1"); from gi.repository import Gtk, WebKit2; import serial; print("GTK, WebKit and serial are available")'
+python -m PyInstaller --clean --noconfirm VacuumGauge.spec
+```
+
+Use the distribution's matching Python rather than a different Python version
+in the virtual environment. The build checks that GTK, Cairo and WebKitGTK
+can be imported; if it fails, run the import check above in the same
+environment and inspect its error. Ubuntu versions that provide WebKitGTK 4.0
+instead can install `gir1.2-webkit2-4.0` and use `"4.0"` in the import check.
 The target system also needs compatible GTK/WebKit libraries and serial-port
-permissions. Build on a Linux distribution compatible with the target.
+permissions. Build on a Linux distribution compatible with the target. For a
+GTK session on KDE, set `PYWEBVIEW_GUI=gtk` when starting the application.
 
 The desktop window serves the dashboard on a random loopback-only port while
 open. Closing the window stops the server and closes the gauge and recording.
