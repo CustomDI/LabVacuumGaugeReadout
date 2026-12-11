@@ -7,15 +7,19 @@ import argparse
 from collections import deque
 from contextlib import closing
 from datetime import datetime
+import csv
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import atexit
 import sqlite3
 from threading import Lock
 
-from dash import Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
+from dash import Dash, Input, Output, Patch, State, ctx, dash_table, dcc, html, no_update
 import plotly.graph_objects as go
 import serial
+from serial.tools import list_ports
+from openpyxl import Workbook
 
 from vacuumgauge import VacuumGauge
 
@@ -36,6 +40,12 @@ _live_history = deque(maxlen=MAX_HISTORY)
 
 def _connect_gauge(port):
     global _gauge
+    if not port or not port.strip():
+        raise ValueError("Select or enter a serial port")
+    port = port.strip()
+    if _gauge is not None and _gauge.port != port:
+        _gauge.ser.close()
+        _gauge = None
     if _gauge is None:
         _gauge = VacuumGauge(port)
     return _gauge
@@ -157,6 +167,67 @@ def _recorded_readings():
         ).fetchall()
 
 
+def _recording_choices():
+    if not RECORDINGS_DIR.exists():
+        return []
+    return [
+        {"label": path.name, "value": path.name}
+        for path in sorted(RECORDINGS_DIR.glob("*.sqlite3"), reverse=True)
+        if path.is_file() and not path.is_symlink()
+    ]
+
+
+def _recording_rows():
+    rows = []
+    for choice in _recording_choices():
+        path = RECORDINGS_DIR / choice["value"]
+        details = path.stat()
+        rows.append({
+            "id": path.name,
+            "name": path.name,
+            "modified": datetime.fromtimestamp(details.st_mtime).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            "size": round(details.st_size / 1024, 1),
+        })
+    return rows
+
+
+def _read_recording(name):
+    if not isinstance(name, str) or name not in {
+        choice["value"] for choice in _recording_choices()
+    }:
+        raise ValueError("Select an available recording")
+    path = RECORDINGS_DIR / name
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        return connection.execute(
+            "SELECT timestamp, pressure_torr FROM readings ORDER BY rowid"
+        ).fetchall()
+
+
+def _export_recording(readings, file_format):
+    if file_format == "csv":
+        stream = StringIO(newline="")
+        writer = csv.writer(stream)
+        writer.writerow(("timestamp", "pressure_torr"))
+        for timestamp, pressure in readings:
+            if isinstance(timestamp, str) and timestamp.lstrip().startswith(("=", "+", "-", "@")):
+                timestamp = "'" + timestamp
+            writer.writerow((timestamp, pressure))
+        return stream.getvalue().encode("utf-8-sig")
+    if file_format == "xlsx":
+        workbook = Workbook()
+        sheet = workbook.create_sheet("Readings", 0)
+        workbook.remove(workbook["Sheet"])
+        sheet.append(("timestamp", "pressure_torr"))
+        for timestamp, pressure in readings:
+            sheet.append((timestamp, pressure))
+            sheet.cell(row=sheet.max_row, column=1).data_type = "s"
+        stream = BytesIO()
+        workbook.save(stream)
+        return stream.getvalue()
+    raise ValueError("Unsupported export format")
+
+
 def _theme_patch(light):
     colors = _plot_colors(light)
     patch = Patch()
@@ -168,7 +239,13 @@ def _theme_patch(light):
     return patch
 
 
+port_input = dcc.Input(
+    id="port-name", type="text", value=os.environ.get("BPG400_PORT", ""),
+    placeholder="Enter serial device path", debounce=True,
+)
+
 main_layout = html.Main(
+    id="live-view",
     className="dashboard",
     children=[
         html.Header(
@@ -214,6 +291,14 @@ main_layout = html.Main(
                 html.Div(
                     [
                         html.Div("ACQUISITION", className="eyebrow"),
+                        html.Div(
+                            [
+                                dcc.Dropdown(id="port-list", placeholder="Available serial ports"),
+                                html.Button("REFRESH PORTS", id="refresh-ports", n_clicks=0),
+                                port_input,
+                            ],
+                            className="port-controls",
+                        ),
                         html.Div(
                             [
                                 html.Button("RECORD", id="record-button", n_clicks=0),
@@ -277,11 +362,162 @@ main_layout = html.Main(
             className="footer",
         ),
         dcc.Interval(id="poll-interval", interval=POLL_INTERVAL_MS, n_intervals=0),
-        dcc.Store(id="port-name", data=os.environ.get("BPG400_PORT")),
     ],
 )
 
-app.layout = html.Div(id="app-shell", className="app-shell", children=[main_layout])
+recordings_layout = html.Main(
+    id="recordings-view",
+    className="dashboard recordings-view",
+    style={"display": "none"},
+    children=[
+        html.Header([
+            html.Div([
+                html.Div("INSTRUMENTATION / VACUUM", className="eyebrow"),
+                html.H1("RECORDINGS", className="brand"),
+            ]),
+        ], className="topbar"),
+        html.Section([
+            html.Div("SAVED RECORDINGS", className="eyebrow"),
+            html.Button("REFRESH", id="refresh-recordings", n_clicks=0),
+            dash_table.DataTable(
+                id="recordings-table",
+                columns=[
+                    {"name": "Recording", "id": "name"},
+                    {"name": "Last modified", "id": "modified"},
+                    {"name": "Size (KB)", "id": "size", "type": "numeric"},
+                ],
+                data=[],
+                row_selectable="single",
+                selected_row_ids=[],
+                sort_action="native",
+                page_size=10,
+                style_table={"overflowX": "auto"},
+                style_cell={"textAlign": "left", "padding": "10px", "whiteSpace": "normal"},
+            ),
+            html.Div(id="history-status", className="connection-status", role="status"),
+            html.Div([
+                html.Button("EXPORT CSV", id="export-csv", n_clicks=0),
+                html.Button("EXPORT EXCEL", id="export-xlsx", n_clicks=0),
+            ], className="button-row export-buttons"),
+            html.Div(id="export-status", className="connection-status", role="status"),
+            dcc.Download(id="recording-download"),
+        ], className="history-panel"),
+        html.Section([
+            html.Div("RECORDED PRESSURE / TORR", className="eyebrow"),
+            dcc.Graph(
+                id="recording-chart", figure=_initial_figure(mode="recording"),
+                config={"displayModeBar": False, "responsive": True}, className="chart",
+            ),
+        ], className="chart-panel"),
+    ],
+)
+
+app.layout = html.Div(
+    id="app-shell", className="app-shell",
+    children=[
+        html.Aside([
+            html.Div("BPG400", className="sidebar-brand"),
+            html.Nav([
+                html.Button("LIVE DASHBOARD", id="nav-live", n_clicks=0, className="nav-active"),
+                html.Button("RECORDINGS", id="nav-recordings", n_clicks=0),
+            ], className="sidebar-nav"),
+        ], className="sidebar"),
+        html.Div([main_layout, recordings_layout], className="page-content"),
+    ],
+)
+
+
+@app.callback(
+    Output("port-list", "options"),
+    Input("refresh-ports", "n_clicks"),
+)
+def refresh_ports(_clicks):
+    return [
+        {"label": f"{port.device} — {port.description}", "value": port.device}
+        for port in list_ports.comports()
+    ]
+
+
+@app.callback(Output("port-name", "value"), Input("port-list", "value"), prevent_initial_call=True)
+def select_port(port):
+    return port if port else no_update
+
+
+@app.callback(
+    Output("recordings-view", "style"),
+    Output("live-view", "style"),
+    Output("nav-live", "className"),
+    Output("nav-recordings", "className"),
+    Input("nav-live", "n_clicks"),
+    Input("nav-recordings", "n_clicks"),
+)
+def navigate(_live, _recordings):
+    history = ctx.triggered_id == "nav-recordings"
+    return (
+        {} if history else {"display": "none"},
+        {"display": "none"} if history else {},
+        "" if history else "nav-active",
+        "nav-active" if history else "",
+    )
+
+
+@app.callback(
+    Output("recordings-table", "data"),
+    Output("history-status", "children"),
+    Input("nav-recordings", "n_clicks"),
+    Input("refresh-recordings", "n_clicks"),
+    Input("stop-button", "n_clicks"),
+)
+def refresh_recordings(_navigation, _refresh, _stop):
+    try:
+        rows = _recording_rows()
+    except OSError as error:
+        return [], f"Could not list recordings: {error}"
+    return rows, f"{len(rows)} recording(s) · Refresh to update"
+
+
+@app.callback(
+    Output("recording-chart", "figure"),
+    Output("export-csv", "disabled"),
+    Output("export-xlsx", "disabled"),
+    Output("export-status", "children"),
+    Input("recordings-table", "selected_row_ids"),
+    Input("refresh-recordings", "n_clicks"),
+    Input("theme-toggle", "n_clicks"),
+)
+def show_recording(selected, _refresh, theme_clicks):
+    light = bool(theme_clicks % 2)
+    if not selected:
+        return _initial_figure(light, "recording"), True, True, "Select a recording to plot or export."
+    name = selected[0]
+    try:
+        with _callback_lock:
+            readings = _read_recording(name)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        return _initial_figure(light, "recording"), True, True, f"Recording read error: {error}"
+    return _initial_figure(light, f"recording-{name}", readings), False, False, f"{len(readings)} samples"
+
+
+@app.callback(
+    Output("recording-download", "data"),
+    Output("history-status", "children", allow_duplicate=True),
+    Input("export-csv", "n_clicks"),
+    Input("export-xlsx", "n_clicks"),
+    State("recordings-table", "selected_row_ids"),
+    prevent_initial_call=True,
+)
+def export_recording(_csv_clicks, _xlsx_clicks, selected):
+    file_format = "csv" if ctx.triggered_id == "export-csv" else "xlsx"
+    try:
+        if not selected:
+            raise ValueError("Select an available recording")
+        name = selected[0]
+        with _callback_lock:
+            readings = _read_recording(name)
+        content = _export_recording(readings, file_format)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        return no_update, f"Export failed: {error}"
+    return dcc.send_bytes(content, f"{Path(name).stem}.{file_format}"), "Export ready"
 
 
 @app.callback(
@@ -308,7 +544,7 @@ def update_theme(n_clicks):
     Input("stop-button", "n_clicks"),
     Input("chart-range", "value"),
     Input("theme-toggle", "n_clicks"),
-    State("port-name", "data"),
+    State("port-name", "value"),
 )
 def update_dashboard(_n_intervals, _record_clicks, _stop_clicks, chart_range, theme_clicks, port):
     with _callback_lock:
@@ -360,7 +596,7 @@ def _update_dashboard(port, chart_range, light):
         reading = _connect_gauge(port).read_measurement(timeout=0.2)
     except TimeoutError:
         status = "Gauge connected · waiting for frame"
-    except (serial.SerialException, OSError) as error:
+    except (serial.SerialException, OSError, ValueError) as error:
         status = f"Serial connection error: {error}"
         status_class = "connection-status error"
 
@@ -440,7 +676,7 @@ def main():
     args = parser.parse_args()
     if not args.port:
         parser.error("provide --port or set BPG400_PORT")
-    main_layout.children[-1].data = args.port
+    setattr(port_input, "value", args.port)
     app.run(host=args.host, port=args.web_port, debug=False)
 
 

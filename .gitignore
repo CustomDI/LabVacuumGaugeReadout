@@ -1,3 +1,6 @@
 __pycache__/
 *.py[cod]
 recordings/
+build/
+dist/
+*.spec.bak

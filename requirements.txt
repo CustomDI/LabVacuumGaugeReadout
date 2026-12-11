@@ -1,3 +1,5 @@
 dash>=2.14
 plotly>=5.18
 pyserial>=3.5
+openpyxl>=3.1
+pywebview>=5.0

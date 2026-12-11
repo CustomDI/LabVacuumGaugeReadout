@@ -1,5 +1,8 @@
+import base64
 import os
+import csv
 from contextlib import closing
+from io import BytesIO, StringIO
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import dashboard
+from openpyxl import load_workbook
 
 
 class DashboardRecordingTests(unittest.TestCase):
@@ -142,6 +146,77 @@ os._exit(0)
         self.assertEqual(result[3], "connection-status error")
         self.assertEqual(len(result[7].data[0].y), 0)
         self.assertIn("unavailable", result[8])
+
+    def test_recording_browser_lists_and_plots_saved_and_active_files(self):
+        dashboard._start_recording()
+        dashboard._record_reading("2026-12-11T09:00:00-07:00", 0.001)
+        first = dashboard._stop_recording()
+        dashboard._start_recording()
+        dashboard._record_reading("2026-12-11T09:01:00-07:00", 0.002)
+        second = dashboard._recording_path
+        self.assertEqual(
+            {choice["value"] for choice in dashboard._recording_choices()},
+            {first.name, second.name},
+        )
+        rows = dashboard._recording_rows()
+        self.assertEqual({row["id"] for row in rows}, {first.name, second.name})
+        figure, csv_disabled, excel_disabled, status = dashboard.show_recording([first.name], 0, 0)
+        self.assertEqual(list(figure.data[0].y), [0.001])
+        self.assertFalse(csv_disabled)
+        self.assertFalse(excel_disabled)
+        self.assertEqual(status, "1 samples")
+        self.assertEqual(dashboard._read_recording(second.name)[0][1], 0.002)
+
+    def test_recording_browser_rejects_missing_or_outside_files(self):
+        for name in ("../outside.sqlite3", "missing.sqlite3"):
+            with self.assertRaises(ValueError):
+                dashboard._read_recording(name)
+        figure, csv_disabled, excel_disabled, status = dashboard.show_recording(["missing.sqlite3"], 0, 0)
+        self.assertEqual(len(figure.data[0].y), 0)
+        self.assertTrue(csv_disabled and excel_disabled)
+        self.assertIn("Recording read error", status)
+
+    def test_csv_and_excel_export_actual_rows_and_defuse_formulas(self):
+        rows = [("2026-12-11T09:00:00-07:00", 0.001), ("=1+1", 0.002)]
+        csv_content = dashboard._export_recording(rows, "csv").decode("utf-8-sig")
+        self.assertEqual(
+            list(csv.reader(StringIO(csv_content))),
+            [["timestamp", "pressure_torr"], [rows[0][0], "0.001"], ["'=1+1", "0.002"]],
+        )
+        workbook = load_workbook(BytesIO(dashboard._export_recording(rows, "xlsx")))
+        sheet = workbook.active
+        self.assertEqual(list(sheet.values), [("timestamp", "pressure_torr")] + rows)
+        self.assertEqual(sheet["A3"].data_type, "s")
+
+    def test_invalid_export_reports_error(self):
+        with patch.object(dashboard, "ctx", SimpleNamespace(triggered_id="export-csv")):
+            download, status = dashboard.export_recording(1, 0, ["../missing.sqlite3"])
+        self.assertIs(download, dashboard.no_update)
+        self.assertIn("Export failed", status)
+
+    def test_selected_recording_is_exported(self):
+        dashboard._start_recording()
+        dashboard._record_reading("2026-12-11T09:00:00-07:00", 0.001)
+        path = dashboard._stop_recording()
+        for trigger, extension in (("export-csv", "csv"), ("export-xlsx", "xlsx")):
+            with self.subTest(format=extension):
+                with patch.object(dashboard, "ctx", SimpleNamespace(triggered_id=trigger)):
+                    download, status = dashboard.export_recording(1, 1, [path.name])
+                self.assertEqual(download["filename"], f"{path.stem}.{extension}")
+                content = base64.b64decode(download["content"])
+                if extension == "csv":
+                    self.assertIn("2026-12-11T09:00:00-07:00,0.001", content.decode("utf-8-sig"))
+                else:
+                    self.assertEqual(load_workbook(BytesIO(content)).active["B2"].value, 0.001)
+                self.assertEqual(status, "Export ready")
+
+    def test_port_change_closes_previous_gauge(self):
+        previous = SimpleNamespace(port="old", ser=SimpleNamespace(close=unittest.mock.Mock()))
+        replacement = SimpleNamespace(port="new")
+        with patch.object(dashboard, "_gauge", previous):
+            with patch.object(dashboard, "VacuumGauge", return_value=replacement):
+                self.assertIs(dashboard._connect_gauge("new"), replacement)
+        previous.ser.close.assert_called_once()
 
 
 if __name__ == "__main__":
